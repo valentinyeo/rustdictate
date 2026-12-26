@@ -302,7 +302,8 @@ mod win_app {
                 let mut caps: WAVEINCAPSW = std::mem::zeroed();
                 if waveInGetDevCapsW(idx as usize, &mut caps, size_of::<WAVEINCAPSW>() as u32) == 0
                 {
-                    let name = from_wide_nul(&caps.szPname).trim().to_string();
+                    let pname = caps.szPname;
+                    let name = from_wide_nul(&pname).trim().to_string();
                     if !name.is_empty() {
                         out.push(name);
                     }
@@ -486,7 +487,11 @@ mod win_app {
             make(VK_V, KEYEVENTF_KEYUP),
             make(VK_CONTROL, KEYEVENTF_KEYUP),
         ];
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
     }
 
     unsafe fn send_unicode_text(text: &str) {
@@ -518,7 +523,11 @@ mod win_app {
             });
         }
         if !inputs.is_empty() {
-            SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
         }
     }
 
@@ -758,7 +767,12 @@ mod win_app {
                 c3.as_ptr(),
             );
             let eng_lbl = to_wide(&format!("Engine: {}", cfg.stt.provider.as_str()));
-            AppendMenuW(menu, MF_POPUP | MF_STRING, eng_menu as usize, eng_lbl.as_ptr());
+            AppendMenuW(
+                menu,
+                MF_POPUP | MF_STRING,
+                eng_menu as usize,
+                eng_lbl.as_ptr(),
+            );
         }
 
         // Mode items
@@ -766,13 +780,23 @@ mod win_app {
         let ptt_lbl = to_wide("Push to Talk (Ctrl+Alt+Space)");
         AppendMenuW(
             menu,
-            MF_STRING | if !cfg.audio.push_to_talk { MF_CHECKED } else { 0 },
+            MF_STRING
+                | if !cfg.audio.push_to_talk {
+                    MF_CHECKED
+                } else {
+                    0
+                },
             IDM_MODE_VAD,
             vad_lbl.as_ptr(),
         );
         AppendMenuW(
             menu,
-            MF_STRING | if cfg.audio.push_to_talk { MF_CHECKED } else { 0 },
+            MF_STRING
+                | if cfg.audio.push_to_talk {
+                    MF_CHECKED
+                } else {
+                    0
+                },
             IDM_MODE_PTT,
             ptt_lbl.as_ptr(),
         );
@@ -805,7 +829,12 @@ mod win_app {
             let def_w = to_wide("System Default");
             AppendMenuW(
                 mic_menu,
-                MF_STRING | if cfg.audio.device_name.is_empty() { MF_CHECKED } else { 0 },
+                MF_STRING
+                    | if cfg.audio.device_name.is_empty() {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
                 IDM_MIC_BASE,
                 def_w.as_ptr(),
             );
@@ -816,7 +845,12 @@ mod win_app {
                 } else {
                     0
                 };
-                AppendMenuW(mic_menu, MF_STRING | chk, IDM_MIC_BASE + 1 + idx, w.as_ptr());
+                AppendMenuW(
+                    mic_menu,
+                    MF_STRING | chk,
+                    IDM_MIC_BASE + 1 + idx,
+                    w.as_ptr(),
+                );
             }
             let cur_mic = if cfg.audio.device_name.is_empty() {
                 "System Default"
@@ -834,13 +868,23 @@ mod win_app {
             let n2 = to_wide("Train / Noisy Travel");
             AppendMenuW(
                 nm_menu,
-                MF_STRING | if cfg.vad.noise_mode == NoiseMode::Normal { MF_CHECKED } else { 0 },
+                MF_STRING
+                    | if cfg.vad.noise_mode == NoiseMode::Normal {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
                 IDM_NOISE_NORMAL,
                 n1.as_ptr(),
             );
             AppendMenuW(
                 nm_menu,
-                MF_STRING | if cfg.vad.noise_mode == NoiseMode::Train { MF_CHECKED } else { 0 },
+                MF_STRING
+                    | if cfg.vad.noise_mode == NoiseMode::Train {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
                 IDM_NOISE_TRAIN,
                 n2.as_ptr(),
             );
@@ -852,7 +896,12 @@ mod win_app {
         let auto_w = to_wide("Start on Boot");
         AppendMenuW(
             menu,
-            MF_STRING | if is_autostart_enabled() { MF_CHECKED } else { 0 },
+            MF_STRING
+                | if is_autostart_enabled() {
+                    MF_CHECKED
+                } else {
+                    0
+                },
             IDM_AUTOSTART,
             auto_w.as_ptr(),
         );
@@ -874,7 +923,15 @@ mod win_app {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
         DestroyMenu(menu);
     }
 
@@ -894,7 +951,14 @@ mod win_app {
             MenuEffect::OpenConfig(path) => {
                 let verb = to_wide("open");
                 let file = to_wide(&path.to_string_lossy());
-                ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                ShellExecuteW(
+                    null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
             }
             MenuEffect::Restart => {
                 let mut buf = [0u16; MAX_PATH as usize];
@@ -979,10 +1043,7 @@ mod win_app {
                         app.mics = list_microphones();
                         let mut cfg = app.shared.cfg.lock().unwrap();
                         if !app.mics.is_empty() {
-                            let cur_idx = app
-                                .mics
-                                .iter()
-                                .position(|m| m == &cfg.audio.device_name);
+                            let cur_idx = app.mics.iter().position(|m| m == &cfg.audio.device_name);
                             cfg.audio.device_name = match cur_idx {
                                 None => app.mics[0].clone(),
                                 Some(i) if i + 1 < app.mics.len() => app.mics[i + 1].clone(),
@@ -999,7 +1060,9 @@ mod win_app {
                         if ptt_enabled && !app.shared.ptt_active.swap(true, Ordering::SeqCst) {
                             let shared = Arc::clone(&app.shared);
                             thread::spawn(move || {
-                                while key_down(VK_SPACE) && key_down(VK_CONTROL) && key_down(VK_MENU)
+                                while key_down(VK_SPACE)
+                                    && key_down(VK_CONTROL)
+                                    && key_down(VK_MENU)
                                 {
                                     thread::sleep(Duration::from_millis(25));
                                 }
@@ -1129,10 +1192,8 @@ mod win_app {
             let cfg_snap = shared.cfg.lock().unwrap().clone();
             shared.restart_audio.store(false, Ordering::SeqCst);
             let dev_id = resolve_device_id(&cfg_snap.audio.device_name);
-            let mut vad = VoiceActivityDetector::new(
-                cfg_snap.vad.clone(),
-                cfg_snap.audio.phrase_pause_ms,
-            );
+            let mut vad =
+                VoiceActivityDetector::new(cfg_snap.vad.clone(), cfg_snap.audio.phrase_pause_ms);
             let mut acc = UtteranceAccumulator::new(3, (SAMPLE_RATE as usize) * 90);
             let mut hpf = (cfg_snap.vad.noise_mode == NoiseMode::Train)
                 .then(|| HighPassFilter::new(SAMPLE_RATE, 120.0));
@@ -1149,29 +1210,22 @@ mod win_app {
                     wFormatTag: WAVE_FORMAT_PCM as u16,
                     nChannels: CHANNELS,
                     nSamplesPerSec: SAMPLE_RATE,
-                    nAvgBytesPerSec: SAMPLE_RATE * u32::from(CHANNELS) * u32::from(BITS_PER_SAMPLE / 8),
+                    nAvgBytesPerSec: SAMPLE_RATE
+                        * u32::from(CHANNELS)
+                        * u32::from(BITS_PER_SAMPLE / 8),
                     nBlockAlign: CHANNELS * (BITS_PER_SAMPLE / 8),
                     wBitsPerSample: BITS_PER_SAMPLE,
                     cbSize: 0,
                 };
                 let mut hwi: HWAVEIN = null_mut();
-                if waveInOpen(
-                    &mut hwi,
-                    dev_id,
-                    &fmt,
-                    ev as usize,
-                    0,
-                    CALLBACK_EVENT,
-                ) != 0
-                {
+                if waveInOpen(&mut hwi, dev_id, &fmt, ev as usize, 0, CALLBACK_EVENT) != 0 {
                     CloseHandle(ev);
                     thread::sleep(Duration::from_secs(2));
                     continue;
                 }
 
-                let mut bufs: Vec<Vec<i16>> = (0..NUM_BUFS)
-                    .map(|_| vec![0i16; CHUNK_SAMPLES])
-                    .collect();
+                let mut bufs: Vec<Vec<i16>> =
+                    (0..NUM_BUFS).map(|_| vec![0i16; CHUNK_SAMPLES]).collect();
                 let mut hdrs: Vec<WAVEHDR> = (0..NUM_BUFS)
                     .map(|i| WAVEHDR {
                         lpData: bufs[i].as_mut_ptr().cast(),
@@ -1336,10 +1390,30 @@ mod win_app {
                 return;
             }
 
-            RegisterHotKey(hwnd, HK_PAUSE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(VK_X));
-            RegisterHotKey(hwnd, HK_LANG, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(VK_L));
-            RegisterHotKey(hwnd, HK_MIC, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(VK_M));
-            RegisterHotKey(hwnd, HK_ENGINE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(VK_P));
+            RegisterHotKey(
+                hwnd,
+                HK_PAUSE,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(VK_X),
+            );
+            RegisterHotKey(
+                hwnd,
+                HK_LANG,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(VK_L),
+            );
+            RegisterHotKey(
+                hwnd,
+                HK_MIC,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(VK_M),
+            );
+            RegisterHotKey(
+                hwnd,
+                HK_ENGINE,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(VK_P),
+            );
             RegisterHotKey(
                 hwnd,
                 HK_PTT,
