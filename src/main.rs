@@ -1424,17 +1424,15 @@ mod win_app {
                             if ignore_sys {
                                 if let Some(canceller) = aec.as_mut() {
                                     let mut render_frame = [0i16; AEC_FRAME_SAMPLES];
-                                    let mut mic_frame = [0i16; AEC_FRAME_SAMPLES];
                                     let mut clean_frame = [0i16; AEC_FRAME_SAMPLES];
-                                    for sub in chunk.chunks_exact_mut(AEC_FRAME_SAMPLES) {
+                                    for sub in chunk.as_chunks_mut::<AEC_FRAME_SAMPLES>().0 {
                                         pop_loopback_frame(&loopback_ring, &mut render_frame);
-                                        mic_frame.copy_from_slice(sub);
                                         let _ = canceller.process_10ms_i16(
                                             &render_frame,
-                                            &mic_frame,
+                                            sub,
                                             &mut clean_frame,
                                         );
-                                        sub.copy_from_slice(&clean_frame);
+                                        *sub = clean_frame;
                                     }
                                 }
                             } else if let Some(f) = hpf.as_mut() {

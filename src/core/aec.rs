@@ -118,23 +118,26 @@ impl EchoCanceller {
     }
 }
 
-/// Deterministic speech-like multi-tone test fixture for verifying echo cancellation in CI.
+/// Deterministic broadband speech-modulated fixture (filtered noise bursts, no stationary
+/// sine peaks that trigger WebRTC's narrowband-tone filter freeze) for verifying AEC3 in CI.
 pub fn synthesize_speech_like_signal(num_samples: usize) -> Vec<i16> {
     let mut out = Vec::with_capacity(num_samples);
     let mut lcg: u64 = 0x5EED_CAFE_1234_5678;
+    let mut lp1 = 0.0f64;
+    let mut lp2 = 0.0f64;
     for i in 0..num_samples {
         let t = i as f64 / f64::from(SAMPLE_RATE);
-        // Syllable-like amplitude envelope (3.5 Hz)
-        let env = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * 3.5 * t).sin();
-        // Speech formants + slight consonant noise so AEC3 has rich broadband excitation
-        let formants = 0.45 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()
-            + 0.30 * (2.0 * std::f64::consts::PI * 610.0 * t).sin()
-            + 0.20 * (2.0 * std::f64::consts::PI * 1450.0 * t).sin();
+        // Natural syllable cadence (~4 Hz bursts with brief pauses)
+        let burst = ((2.0 * std::f64::consts::PI * 3.7 * t).sin() + 0.35).clamp(0.0, 1.0);
         lcg = lcg
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let noise = (((lcg >> 33) as f64) / (u32::MAX as f64) - 0.5) * 0.55;
-        let sample = ((formants + noise) * env * 14_000.0).clamp(-32767.0, 32767.0) as i16;
+        let white = (((lcg >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+        // Two-pole speech-band shaping (~300 Hz - 3400 Hz broadband voice spectrum)
+        lp1 += 0.38 * (white - lp1);
+        lp2 += 0.06 * (lp1 - lp2);
+        let speech_band = lp1 - lp2;
+        let sample = (speech_band * burst * 24_000.0).clamp(-32767.0, 32767.0) as i16;
         out.push(sample);
     }
     out
