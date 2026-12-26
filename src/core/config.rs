@@ -306,6 +306,9 @@ impl AppConfig {
 
     pub fn parse_toml(raw: &str) -> Result<Self, String> {
         let mut cfg: Self = toml::from_str(raw).map_err(|e| format!("invalid config.toml: {e}"))?;
+        if !raw.contains("[cohere]") && !cfg.deepgram.language.trim().is_empty() {
+            cfg.cohere.language = cfg.deepgram.language.clone();
+        }
         cfg.normalize();
         Ok(cfg)
     }
