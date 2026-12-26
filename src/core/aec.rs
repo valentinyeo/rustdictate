@@ -201,9 +201,8 @@ mod tests {
 
         for frame_idx in 0..total_frames {
             let start = frame_idx * AEC_FRAME_SAMPLES;
-            let c: [i16; AEC_FRAME_SAMPLES] = voice[start..start + AEC_FRAME_SAMPLES]
-                .try_into()
-                .unwrap();
+            let c: [i16; AEC_FRAME_SAMPLES] =
+                voice[start..start + AEC_FRAME_SAMPLES].try_into().unwrap();
             let mut out = [0i16; AEC_FRAME_SAMPLES];
             let _ = aec.process_10ms_i16(&silent, &c, &mut out);
             if frame_idx >= 20 {

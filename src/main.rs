@@ -1242,7 +1242,7 @@ mod win_app {
         let mut client = device
             .get_iaudioclient()
             .map_err(|e| format!("audio client: {e}"))?;
-        let fmt = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, 1, None);
+        let fmt = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 1, None);
         let mode = StreamMode::PollingShared {
             autoconvert: true,
             buffer_duration_hns: 400_000,

@@ -10,4 +10,4 @@
 Launch `rustdictate.exe` on Windows; WASAPI loopback captures system playback (YouTube, video, music) and pure-Rust WebRTC AEC3 cancels speaker bleed in real time before VAD/STT so computer audio is never transcribed. Speak naturally in Always-On VAD mode (or hold `Ctrl+Alt+Space` in Push-to-Talk mode) to transcribe and paste while preserving clipboard contents.
 
 ## Automated Proof
-`rustdictate --self-test` verifies >12 dB WebRTC AEC3 echo suppression on delayed speaker bleed, 16 kHz mono WAV encoding, 120 Hz rumble filtering, VAD start/pause detection, and utterance bounds. `verify.py` verifies `aec3_echo_cancel=true`, `hook_free=true`, and zero `WH_KEYBOARD_LL` references across `src/` (audited after AudioFormat u32 + rustfmt fix).
+`rustdictate --self-test` verifies >12 dB WebRTC AEC3 echo suppression on delayed speaker bleed, 16 kHz mono WAV encoding, 120 Hz rumble filtering, VAD start/pause detection, and utterance bounds. `verify.py` verifies `aec3_echo_cancel=true`, `hook_free=true`, and zero `WH_KEYBOARD_LL` references across `src/` (audited after WaveFormat usize + rustfmt fix).
