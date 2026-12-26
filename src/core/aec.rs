@@ -137,7 +137,7 @@ pub fn synthesize_speech_like_signal(num_samples: usize) -> Vec<i16> {
         lp1 += 0.38 * (white - lp1);
         lp2 += 0.06 * (lp1 - lp2);
         let speech_band = lp1 - lp2;
-        let sample = (speech_band * burst * 24_000.0).clamp(-32767.0, 32767.0) as i16;
+        let sample = (speech_band * burst * 48_000.0).clamp(-32767.0, 32767.0) as i16;
         out.push(sample);
     }
     out
