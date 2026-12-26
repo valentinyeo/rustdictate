@@ -30,7 +30,7 @@ pub struct EchoCanceller {
 
 impl EchoCanceller {
     pub fn new(initial_delay_ms: i32) -> Result<Self, String> {
-        let format = AudioFormat::ten_ms(SAMPLE_RATE as usize, 1);
+        let format = AudioFormat::ten_ms(SAMPLE_RATE, 1);
         let pipeline = linear::builder(format, format)
             .enable_high_pass_filter(true)
             .enable_noise_suppression(true)
@@ -166,10 +166,12 @@ mod tests {
 
         for frame_idx in 0..total_frames {
             let start = frame_idx * AEC_FRAME_SAMPLES;
-            let r: [i16; AEC_FRAME_SAMPLES] =
-                render_all[start..start + AEC_FRAME_SAMPLES].try_into().unwrap();
-            let c: [i16; AEC_FRAME_SAMPLES] =
-                capture_all[start..start + AEC_FRAME_SAMPLES].try_into().unwrap();
+            let r: [i16; AEC_FRAME_SAMPLES] = render_all[start..start + AEC_FRAME_SAMPLES]
+                .try_into()
+                .unwrap();
+            let c: [i16; AEC_FRAME_SAMPLES] = capture_all[start..start + AEC_FRAME_SAMPLES]
+                .try_into()
+                .unwrap();
             let mut out = [0i16; AEC_FRAME_SAMPLES];
             let _ = aec.process_10ms_i16(&r, &c, &mut out);
             // Evaluate the last 1.0 second after AEC3 converges
@@ -199,8 +201,9 @@ mod tests {
 
         for frame_idx in 0..total_frames {
             let start = frame_idx * AEC_FRAME_SAMPLES;
-            let c: [i16; AEC_FRAME_SAMPLES] =
-                voice[start..start + AEC_FRAME_SAMPLES].try_into().unwrap();
+            let c: [i16; AEC_FRAME_SAMPLES] = voice[start..start + AEC_FRAME_SAMPLES]
+                .try_into()
+                .unwrap();
             let mut out = [0i16; AEC_FRAME_SAMPLES];
             let _ = aec.process_10ms_i16(&silent, &c, &mut out);
             if frame_idx >= 20 {
