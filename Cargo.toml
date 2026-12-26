@@ -1,6 +1,6 @@
 [package]
 name = "rustdictate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight Windows dictation tray app and CLI in Rust supporting Cohere Transcribe 2 and Deepgram Nova-3"
 license = "MIT"
@@ -18,12 +18,14 @@ default = []
 break-invariant = []
 
 [dependencies]
+aec3 = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
 ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -23,5 +23,5 @@ python3 .claude/skills/formal-verify-rustdictate/scripts/check-mutation.py
 
 ## Coverage Record
 
-- Files: `src/core/audio.rs`, `src/core/config.rs`, `src/core/stt.rs`, `src/core/vad.rs`
-- Sync status: verified after inheriting legacy Deepgram language into missing [cohere] section
+- Files: `src/core/aec.rs`, `src/core/audio.rs`, `src/core/config.rs`, `src/core/stt.rs`, `src/core/vad.rs`
+- Sync status: verified with v0.2.0 WebRTC AEC3 speaker echo cancellation and WASAPI loopback

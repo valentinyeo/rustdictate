@@ -1,12 +1,13 @@
 # Audio Capture, Adaptive VAD, Tray & Hook-Free Hotkeys
 
 ## Scope
+- `src/core/aec.rs`
 - `src/core/audio.rs`
 - `src/core/vad.rs`
 - `src/main.rs`
 
 ## User Flow
-Launch `rustdictate.exe` on Windows; speak naturally in Always-On VAD mode (or hold `Ctrl+Alt+Space` in Push-to-Talk mode) to transcribe and paste into the active window while preserving clipboard contents. Toggle pause with `Ctrl+Alt+X` or left-click the tray icon.
+Launch `rustdictate.exe` on Windows; WASAPI loopback captures system playback (YouTube, video, music) and pure-Rust WebRTC AEC3 cancels speaker bleed in real time before VAD/STT so computer audio is never transcribed. Speak naturally in Always-On VAD mode (or hold `Ctrl+Alt+Space` in Push-to-Talk mode) to transcribe and paste while preserving clipboard contents.
 
 ## Automated Proof
-`rustdictate --self-test` verifies 16 kHz mono WAV encoding, 120 Hz rumble filtering, VAD start/pause detection, and utterance bounds. `verify.py` verifies `hook_free=true` and zero `WH_KEYBOARD_LL` references across `src/` (audited after packed `WAVEINCAPSW` alignment and rustfmt cleanup).
+`rustdictate --self-test` verifies >12 dB WebRTC AEC3 echo suppression on delayed speaker bleed, 16 kHz mono WAV encoding, 120 Hz rumble filtering, VAD start/pause detection, and utterance bounds. `verify.py` verifies `aec3_echo_cancel=true`, `hook_free=true`, and zero `WH_KEYBOARD_LL` references across `src/`.

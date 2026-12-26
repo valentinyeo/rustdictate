@@ -4,7 +4,8 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use rustdictate::core::audio::{encode_wav_16khz_mono, HighPassFilter};
+use rustdictate::core::aec::{synthesize_speech_like_signal, EchoCanceller, AEC_FRAME_SAMPLES};
+use rustdictate::core::audio::{chunk_rms, encode_wav_16khz_mono, HighPassFilter};
 use rustdictate::core::config::{AppConfig, NoiseMode, SttProvider, VadConfig};
 use rustdictate::core::stt::{
     build_cohere_multipart, extract_cohere_text, extract_deepgram_text, transcribe_wav,
@@ -66,8 +67,38 @@ fn run_self_test() -> Result<String, String> {
     if cfg.vad.effective().speech_start_chunks < 4 {
         return Err("train noise mode tightening failed".to_string());
     }
+
+    // Verify real WebRTC AEC3 cancels simulated delayed speaker bleed
+    let mut aec = EchoCanceller::new(30)?;
+    let render_all = synthesize_speech_like_signal(220 * AEC_FRAME_SAMPLES);
+    let delay = 480usize;
+    let mut raw_tail = Vec::new();
+    let mut clean_tail = Vec::new();
+    for f in 0..220usize {
+        let s = f * AEC_FRAME_SAMPLES;
+        let mut r = [0i16; AEC_FRAME_SAMPLES];
+        let mut c = [0i16; AEC_FRAME_SAMPLES];
+        r.copy_from_slice(&render_all[s..s + AEC_FRAME_SAMPLES]);
+        for (i, slot) in c.iter_mut().enumerate() {
+            let idx = s + i;
+            if idx >= delay {
+                *slot = (f64::from(render_all[idx - delay]) * 0.65) as i16;
+            }
+        }
+        let mut out = [0i16; AEC_FRAME_SAMPLES];
+        let _ = aec.process_10ms_i16(&r, &c, &mut out);
+        if f >= 140 {
+            raw_tail.extend_from_slice(&c);
+            clean_tail.extend_from_slice(&out);
+        }
+    }
+    let sup_db = 20.0 * (chunk_rms(&raw_tail) / chunk_rms(&clean_tail).max(1e-7)).log10();
+    if sup_db <= 12.0 {
+        return Err(format!("AEC3 echo suppression too low: {sup_db:.1} dB"));
+    }
+
     Ok(format!(
-        "self-test ok version={VERSION} provider={} model={}",
+        "self-test ok version={VERSION} provider={} model={} aec3_db={sup_db:.1}",
         cfg.stt.provider.as_str(),
         cfg.cohere.model
     ))
@@ -130,10 +161,11 @@ fn handle_cli_flags(args: &[String]) -> Option<ExitCode> {
                 "non-windows"
             };
             println!(
-                "ok version={VERSION} platform={platform} provider={} cohere_key={} deepgram_key={} hook_free=true",
+                "ok version={VERSION} platform={platform} provider={} cohere_key={} deepgram_key={} aec3_echo_cancel=true ignore_system_audio={} hook_free=true",
                 cfg.stt.provider.as_str(),
                 !cfg.cohere.api_key.is_empty(),
-                !cfg.deepgram.api_key.is_empty()
+                !cfg.deepgram.api_key.is_empty(),
+                cfg.audio.ignore_system_audio
             );
             Some(ExitCode::SUCCESS)
         }
@@ -183,6 +215,7 @@ fn main() -> ExitCode {
 #[cfg(windows)]
 mod win_app {
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::path::PathBuf;
@@ -192,6 +225,7 @@ mod win_app {
     use std::thread;
     use std::time::Duration;
 
+    use rustdictate::core::aec::{EchoCanceller, AEC_FRAME_SAMPLES};
     use rustdictate::core::audio::{
         encode_wav_16khz_mono, HighPassFilter, BITS_PER_SAMPLE, CHANNELS, SAMPLE_RATE,
     };
@@ -269,6 +303,7 @@ mod win_app {
     const IDM_LANG_AUTO: usize = 1022;
     const IDM_NOISE_NORMAL: usize = 1030;
     const IDM_NOISE_TRAIN: usize = 1031;
+    const IDM_IGNORE_SYSTEM_AUDIO: usize = 1035;
     const IDM_AUTOSTART: usize = 1040;
     const IDM_OPEN_CONFIG: usize = 1041;
     const IDM_PAUSE: usize = 1042;
@@ -893,6 +928,18 @@ mod win_app {
         }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let aec_w = to_wide("Ignore System Audio (AEC3)");
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if cfg.audio.ignore_system_audio {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            IDM_IGNORE_SYSTEM_AUDIO,
+            aec_w.as_ptr(),
+        );
         let auto_w = to_wide("Start on Boot");
         AppendMenuW(
             menu,
@@ -1125,6 +1172,10 @@ mod win_app {
                             app.shared.restart_audio.store(true, Ordering::SeqCst);
                             save = true;
                         }
+                        IDM_IGNORE_SYSTEM_AUDIO => {
+                            cfg.audio.ignore_system_audio = !cfg.audio.ignore_system_audio;
+                            save = true;
+                        }
                         IDM_AUTOSTART => {
                             set_autostart(!is_autostart_enabled());
                         }
@@ -1178,9 +1229,114 @@ mod win_app {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    fn audio_worker(shared: Arc<SharedRuntime>, tx_utt: mpsc::Sender<Vec<i16>>) {
-        const CHUNK_SAMPLES: usize = (SAMPLE_RATE as usize) / 10; // 100ms
-        const NUM_BUFS: usize = 4;
+    fn run_wasapi_loopback_session(
+        shared: &Arc<SharedRuntime>,
+        ring: &Arc<Mutex<VecDeque<i16>>>,
+    ) -> Result<(), String> {
+        use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+
+        let enumerator = DeviceEnumerator::new().map_err(|e| format!("enumerator: {e}"))?;
+        let device = enumerator
+            .get_default_device(Direction::Render)
+            .map_err(|e| format!("default render device: {e}"))?;
+        let mut client = device
+            .get_iaudioclient()
+            .map_err(|e| format!("audio client: {e}"))?;
+        let fmt = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, 1, None);
+        let mode = StreamMode::PollingShared {
+            autoconvert: true,
+            buffer_duration_hns: 400_000,
+        };
+        client
+            .initialize_client(&fmt, Direction::Capture, mode, None)
+            .map_err(|e| format!("init loopback: {e}"))?;
+        let capture = client
+            .get_audiocaptureclient()
+            .map_err(|e| format!("capture client: {e}"))?;
+        client
+            .start_stream()
+            .map_err(|e| format!("start loopback: {e}"))?;
+
+        let max_ring = (SAMPLE_RATE as usize) / 5; // 200 ms cap to prevent drift
+        let mut raw_bytes: VecDeque<u8> = VecDeque::with_capacity(8192);
+
+        while !shared.stop.load(Ordering::SeqCst) {
+            if shared.paused.load(Ordering::SeqCst) {
+                raw_bytes.clear();
+                ring.lock().unwrap().clear();
+                thread::sleep(Duration::from_millis(60));
+                continue;
+            }
+            match capture.get_next_packet_size() {
+                Ok(Some(frames)) if frames > 0 => {
+                    if let Err(e) = capture.read_from_device_to_deque(&mut raw_bytes) {
+                        let _ = client.stop_stream();
+                        return Err(format!("read loopback: {e}"));
+                    }
+                    let mut guard = ring.lock().unwrap();
+                    while raw_bytes.len() >= 4 {
+                        let b0 = raw_bytes.pop_front().unwrap();
+                        let b1 = raw_bytes.pop_front().unwrap();
+                        let b2 = raw_bytes.pop_front().unwrap();
+                        let b3 = raw_bytes.pop_front().unwrap();
+                        let sample_f = f32::from_le_bytes([b0, b1, b2, b3]);
+                        let sample_i = if sample_f.is_finite() {
+                            (sample_f.clamp(-1.0, 1.0) * 32767.0).round() as i16
+                        } else {
+                            0
+                        };
+                        guard.push_back(sample_i);
+                    }
+                    while guard.len() > max_ring {
+                        guard.pop_front();
+                    }
+                }
+                Ok(_) => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = client.stop_stream();
+                    return Err(format!("loopback packet size: {e}"));
+                }
+            }
+        }
+        let _ = client.stop_stream();
+        Ok(())
+    }
+
+    fn loopback_worker(shared: Arc<SharedRuntime>, ring: Arc<Mutex<VecDeque<i16>>>) {
+        let _ = wasapi::initialize_mta();
+        while !shared.stop.load(Ordering::SeqCst) {
+            if shared.paused.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(120));
+                continue;
+            }
+            let _ = run_wasapi_loopback_session(&shared, &ring);
+            if !shared.stop.load(Ordering::SeqCst) {
+                ring.lock().unwrap().clear();
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+
+    fn pop_loopback_frame(ring: &Mutex<VecDeque<i16>>, out: &mut [i16; AEC_FRAME_SAMPLES]) {
+        let mut guard = ring.lock().unwrap();
+        if guard.len() >= AEC_FRAME_SAMPLES {
+            for slot in out.iter_mut() {
+                *slot = guard.pop_front().unwrap_or(0);
+            }
+        } else {
+            out.fill(0);
+        }
+    }
+
+    fn audio_worker(
+        shared: Arc<SharedRuntime>,
+        loopback_ring: Arc<Mutex<VecDeque<i16>>>,
+        tx_utt: mpsc::Sender<Vec<i16>>,
+    ) {
+        const CHUNK_SAMPLES: usize = (SAMPLE_RATE as usize) / 50; // 20 ms = 2 x 10 ms AEC3 frames
+        const NUM_BUFS: usize = 8;
 
         while !shared.stop.load(Ordering::SeqCst) {
             if shared.paused.load(Ordering::SeqCst) {
@@ -1194,9 +1350,10 @@ mod win_app {
             let dev_id = resolve_device_id(&cfg_snap.audio.device_name);
             let mut vad =
                 VoiceActivityDetector::new(cfg_snap.vad.clone(), cfg_snap.audio.phrase_pause_ms);
-            let mut acc = UtteranceAccumulator::new(3, (SAMPLE_RATE as usize) * 90);
+            let mut acc = UtteranceAccumulator::new(15, (SAMPLE_RATE as usize) * 90);
             let mut hpf = (cfg_snap.vad.noise_mode == NoiseMode::Train)
                 .then(|| HighPassFilter::new(SAMPLE_RATE, 120.0));
+            let mut aec = EchoCanceller::new(40).ok();
             let mut ptt_samples: Vec<i16> = Vec::new();
             let mut was_ptt = false;
 
@@ -1250,8 +1407,11 @@ mod win_app {
                     && !shared.paused.load(Ordering::SeqCst)
                     && !shared.restart_audio.load(Ordering::SeqCst)
                 {
-                    WaitForSingleObject(ev, 150);
-                    let ptt_mode = shared.cfg.lock().unwrap().audio.push_to_talk;
+                    WaitForSingleObject(ev, 80);
+                    let (ptt_mode, ignore_sys) = {
+                        let g = shared.cfg.lock().unwrap();
+                        (g.audio.push_to_talk, g.audio.ignore_system_audio)
+                    };
                     let ptt_now = shared.ptt_active.load(Ordering::SeqCst);
 
                     for i in 0..NUM_BUFS {
@@ -1261,9 +1421,27 @@ mod win_app {
                         let count = (hdrs[i].dwBytesRecorded as usize) / 2;
                         if count > 0 {
                             let mut chunk = bufs[i][..count.min(CHUNK_SAMPLES)].to_vec();
-                            if let Some(f) = hpf.as_mut() {
+                            if ignore_sys {
+                                if let Some(canceller) = aec.as_mut() {
+                                    let mut render_frame = [0i16; AEC_FRAME_SAMPLES];
+                                    let mut mic_frame = [0i16; AEC_FRAME_SAMPLES];
+                                    let mut clean_frame = [0i16; AEC_FRAME_SAMPLES];
+                                    for sub in chunk.chunks_exact_mut(AEC_FRAME_SAMPLES) {
+                                        pop_loopback_frame(&loopback_ring, &mut render_frame);
+                                        mic_frame.copy_from_slice(sub);
+                                        let _ = canceller.process_10ms_i16(
+                                            &render_frame,
+                                            &mic_frame,
+                                            &mut clean_frame,
+                                        );
+                                        sub.copy_from_slice(&clean_frame);
+                                    }
+                                }
+                            } else if let Some(f) = hpf.as_mut() {
                                 f.process_in_place(&mut chunk);
                             }
+                            let chunk_ms =
+                                ((chunk.len() as u64) * 1000 / u64::from(SAMPLE_RATE)).max(10);
                             if ptt_mode {
                                 if ptt_now {
                                     was_ptt = true;
@@ -1281,7 +1459,7 @@ mod win_app {
                                     }
                                 }
                             } else {
-                                let ev_vad = vad.process_chunk(&chunk, 100);
+                                let ev_vad = vad.process_chunk(&chunk, chunk_ms);
                                 if matches!(ev_vad, VadEvent::SpeechStarted | VadEvent::Speaking) {
                                     shared.set_status(STATUS_SPEAKING);
                                 }
@@ -1451,9 +1629,14 @@ mod win_app {
             });
 
             let (tx_utt, rx_utt) = mpsc::channel::<Vec<i16>>();
+            let loopback_ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(4096)));
+            let shared_lb = Arc::clone(&shared);
+            let ring_lb = Arc::clone(&loopback_ring);
             let shared_audio = Arc::clone(&shared);
+            let ring_audio = Arc::clone(&loopback_ring);
             let shared_stt = Arc::clone(&shared);
-            thread::spawn(move || audio_worker(shared_audio, tx_utt));
+            thread::spawn(move || loopback_worker(shared_lb, ring_lb));
+            thread::spawn(move || audio_worker(shared_audio, ring_audio, tx_utt));
             thread::spawn(move || stt_worker(shared_stt, rx_utt));
 
             let mut msg: MSG = std::mem::zeroed();

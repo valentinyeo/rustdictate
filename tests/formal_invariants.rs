@@ -1,4 +1,5 @@
 use proptest::prelude::*;
+use rustdictate::core::aec::{EchoCanceller, AEC_FRAME_SAMPLES};
 use rustdictate::core::audio::encode_wav_16khz_mono;
 use rustdictate::core::config::{ApiKey, AppConfig, NoiseMode, VadConfig};
 use rustdictate::core::stt::{build_cohere_multipart, is_retriable_status};
@@ -96,4 +97,14 @@ fn train_noise_mode_enforces_strict_floors_and_retry_table_is_exact() {
     let mut app = AppConfig::default();
     assert_eq!(app.toggle_en_de(), "de");
     assert_eq!(app.toggle_en_de(), "en");
+
+    // Silent speaker + silent mic must remain completely silent after AEC3
+    let mut aec = EchoCanceller::new(30).unwrap();
+    let zeros = [0i16; AEC_FRAME_SAMPLES];
+    let mut out = [123i16; AEC_FRAME_SAMPLES];
+    for _ in 0..20 {
+        let stats = aec.process_10ms_i16(&zeros, &zeros, &mut out);
+        assert!(stats.clean_rms < 1e-4);
+        assert!(!stats.render_active);
+    }
 }

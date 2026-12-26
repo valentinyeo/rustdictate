@@ -140,9 +140,9 @@ def main() -> int:
         v = run_cmd([str(bin_path), "--version"], env).stdout.strip()
         assert v.startswith("rustdictate "), f"Bad version: {v}"
         doc = run_cmd([str(bin_path), "--doctor"], env).stdout.strip()
-        assert "hook_free=true" in doc and "cohere_key=true" in doc and "deepgram_key=true" in doc
+        assert "hook_free=true" in doc and "aec3_echo_cancel=true" in doc and "cohere_key=true" in doc and "deepgram_key=true" in doc
         st = run_cmd([str(bin_path), "--self-test"], env).stdout.strip()
-        assert "self-test ok" in st
+        assert "self-test ok" in st and "aec3_db=" in st
 
         # 1. Cohere Transcribe 2 (with 429 retry recovery)
         r_cohere = run_cmd(
