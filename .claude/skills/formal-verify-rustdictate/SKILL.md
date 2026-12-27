@@ -24,4 +24,4 @@ python3 .claude/skills/formal-verify-rustdictate/scripts/check-mutation.py
 ## Coverage Record
 
 - Files: `src/core/aec.rs`, `src/core/audio.rs`, `src/core/config.rs`, `src/core/stt.rs`, `src/core/vad.rs`
-- Sync status: verified with v0.2.1 native-format WASAPI loopback + LoopbackResampler + AEC3
+- Sync status: verified with v0.2.2 paced WASAPI loopback, Condvar idle sleep, and display-off suspend

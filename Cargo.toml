@@ -1,6 +1,6 @@
 [package]
 name = "rustdictate"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Lightweight Windows dictation tray app and CLI in Rust supporting Cohere Transcribe 2 and Deepgram Nova-3"
 license = "MIT"
@@ -34,6 +34,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",

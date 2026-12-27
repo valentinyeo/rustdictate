@@ -240,7 +240,7 @@ mod win_app {
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -255,6 +255,7 @@ mod win_app {
     use rustdictate::core::stt::transcribe_wav;
     use rustdictate::core::vad::{UtteranceAccumulator, VadEvent, VoiceActivityDetector};
 
+    use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
         MAX_PATH, POINT, WPARAM,
@@ -274,6 +275,10 @@ mod win_app {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Power::{
+        RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+        POWERBROADCAST_SETTING,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -297,8 +302,17 @@ mod win_app {
         DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
         LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
         TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP,
-        MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP,
-        WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
+        MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+        PBT_POWERSETTINGCHANGE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP,
+        WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+        WNDCLASSEXW,
+    };
+
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
+        data1: 0x6FE6_9556,
+        data2: 0x704A,
+        data3: 0x47A0,
+        data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
     };
 
     const CF_UNICODETEXT: u32 = 13;
@@ -656,11 +670,14 @@ mod win_app {
         cfg: Mutex<AppConfig>,
         cfg_path: PathBuf,
         paused: AtomicBool,
+        display_off: AtomicBool,
         ptt_active: AtomicBool,
         restart_audio: AtomicBool,
         stop: AtomicBool,
         status: AtomicU8,
         hwnd_addr: usize,
+        wake_lock: Mutex<()>,
+        wake_cv: Condvar,
     }
 
     impl SharedRuntime {
@@ -671,6 +688,38 @@ mod win_app {
                     PostMessageW(self.hwnd_addr as HWND, WM_STATE_REFRESH, 0, 0);
                 }
             }
+        }
+
+        fn notify_workers(&self) {
+            let _g = self.wake_lock.lock().unwrap();
+            self.wake_cv.notify_all();
+        }
+
+        fn wait_until_woken(&self) {
+            let g = self.wake_lock.lock().unwrap();
+            let _ = self.wake_cv.wait(g);
+        }
+
+        fn should_capture_mic(&self) -> bool {
+            if self.stop.load(Ordering::SeqCst)
+                || self.paused.load(Ordering::SeqCst)
+                || self.display_off.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            let ptt_mode = self.cfg.lock().unwrap().audio.push_to_talk;
+            if ptt_mode {
+                self.ptt_active.load(Ordering::SeqCst)
+            } else {
+                true
+            }
+        }
+
+        fn should_capture_loopback(&self) -> bool {
+            if !self.should_capture_mic() {
+                return false;
+            }
+            self.cfg.lock().unwrap().audio.ignore_system_audio
         }
     }
 
@@ -1010,6 +1059,7 @@ mod win_app {
         } else {
             STATUS_LISTENING
         });
+        shared.notify_workers();
     }
 
     unsafe fn apply_menu_effect(eff: MenuEffect) {
@@ -1125,6 +1175,7 @@ mod win_app {
                     HK_PTT => {
                         let ptt_enabled = app.shared.cfg.lock().unwrap().audio.push_to_talk;
                         if ptt_enabled && !app.shared.ptt_active.swap(true, Ordering::SeqCst) {
+                            app.shared.notify_workers();
                             let shared = Arc::clone(&app.shared);
                             thread::spawn(move || {
                                 while key_down(VK_SPACE)
@@ -1134,6 +1185,7 @@ mod win_app {
                                     thread::sleep(Duration::from_millis(25));
                                 }
                                 shared.ptt_active.store(false, Ordering::SeqCst);
+                                shared.notify_workers();
                             });
                         }
                     }
@@ -1164,10 +1216,12 @@ mod win_app {
                         }
                         IDM_MODE_VAD => {
                             cfg.audio.push_to_talk = false;
+                            app.shared.restart_audio.store(true, Ordering::SeqCst);
                             save = true;
                         }
                         IDM_MODE_PTT => {
                             cfg.audio.push_to_talk = true;
+                            app.shared.restart_audio.store(true, Ordering::SeqCst);
                             save = true;
                         }
                         IDM_LANG_EN => {
@@ -1229,6 +1283,7 @@ mod win_app {
                         let _ = cfg.save_atomic(&app.shared.cfg_path);
                     }
                     drop(cfg);
+                    app.shared.notify_workers();
                     app.update_tray(false);
                     out
                 })
@@ -1236,9 +1291,40 @@ mod win_app {
                 apply_menu_effect(eff);
                 return 0;
             }
+            WM_POWERBROADCAST => {
+                let ev = wparam as u32;
+                if ev == PBT_POWERSETTINGCHANGE && lparam != 0 {
+                    let setting = &*(lparam as *const POWERBROADCAST_SETTING);
+                    if setting.PowerSetting.data1 == GUID_CONSOLE_DISPLAY_STATE.data1 {
+                        let off = setting.Data[0] == 0;
+                        with_app(|app| {
+                            if app.shared.display_off.swap(off, Ordering::SeqCst) != off {
+                                append_diag_log(&format!("power: display_off={off}"));
+                                app.shared.notify_workers();
+                            }
+                        });
+                    }
+                    return 1;
+                } else if ev == PBT_APMSUSPEND {
+                    with_app(|app| {
+                        app.shared.display_off.store(true, Ordering::SeqCst);
+                        append_diag_log("power: suspend");
+                        app.shared.notify_workers();
+                    });
+                    return 1;
+                } else if ev == PBT_APMRESUMEAUTOMATIC {
+                    with_app(|app| {
+                        app.shared.display_off.store(false, Ordering::SeqCst);
+                        append_diag_log("power: resume");
+                        app.shared.notify_workers();
+                    });
+                    return 1;
+                }
+            }
             WM_DESTROY => {
                 with_app(|app| {
                     app.shared.stop.store(true, Ordering::SeqCst);
+                    app.shared.notify_workers();
                     app.remove_tray();
                 });
                 PostQuitMessage(0);
@@ -1419,61 +1505,76 @@ mod win_app {
         let mut scratch_f32: Vec<f32> = Vec::with_capacity(4096);
         let mut scratch_16k: Vec<i16> = Vec::with_capacity(1024);
         let mut resampler = LoopbackResampler::new(src_rate, src_ch);
+        let mut stalled_reads: u32 = 0;
 
-        while !shared.stop.load(Ordering::SeqCst) {
-            if shared.paused.load(Ordering::SeqCst) {
-                raw_bytes.clear();
-                ring.lock().unwrap().clear();
-                thread::sleep(Duration::from_millis(60));
-                continue;
-            }
-            match capture.get_next_packet_size() {
-                Ok(Some(frames)) if frames > 0 => {
-                    if let Err(e) = capture.read_from_device_to_deque(&mut raw_bytes) {
-                        let _ = client.stop_stream();
-                        return Err(format!("read loopback: {e}"));
-                    }
-                    decode_native_packet_to_f32(
-                        &mut raw_bytes,
-                        src_bits,
-                        is_float,
-                        &mut scratch_f32,
-                    );
-                    scratch_16k.clear();
-                    resampler.push_interleaved_f32(&scratch_f32, &mut scratch_16k);
-                    if !scratch_16k.is_empty() {
-                        let mut guard = ring.lock().unwrap();
-                        guard.extend(scratch_16k.iter().copied());
-                        while guard.len() > max_ring {
-                            guard.pop_front();
+        while shared.should_capture_loopback() {
+            const MAX_PACKETS_PER_TICK: usize = 4;
+            let mut drained = 0usize;
+            while drained < MAX_PACKETS_PER_TICK && shared.should_capture_loopback() {
+                match capture.get_next_packet_size() {
+                    Ok(Some(frames)) if frames > 0 => {
+                        let before = raw_bytes.len();
+                        if let Err(e) = capture.read_from_device_to_deque(&mut raw_bytes) {
+                            let _ = client.stop_stream();
+                            return Err(format!("read loopback: {e}"));
                         }
+                        if raw_bytes.len() == before {
+                            stalled_reads = stalled_reads.saturating_add(1);
+                            if stalled_reads >= 20 {
+                                let _ = client.stop_stream();
+                                return Err("loopback stalled (zero bytes on ready packet)".to_string());
+                            }
+                            break;
+                        }
+                        stalled_reads = 0;
+                        decode_native_packet_to_f32(
+                            &mut raw_bytes,
+                            src_bits,
+                            is_float,
+                            &mut scratch_f32,
+                        );
+                        scratch_16k.clear();
+                        resampler.push_interleaved_f32(&scratch_f32, &mut scratch_16k);
+                        if !scratch_16k.is_empty() {
+                            let mut guard = ring.lock().unwrap();
+                            guard.extend(scratch_16k.iter().copied());
+                            while guard.len() > max_ring {
+                                guard.pop_front();
+                            }
+                        }
+                        drained += 1;
+                    }
+                    Ok(_) => {
+                        stalled_reads = 0;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = client.stop_stream();
+                        return Err(format!("loopback packet size: {e}"));
                     }
                 }
-                Ok(_) => {
-                    thread::sleep(Duration::from_millis(8));
-                }
-                Err(e) => {
-                    let _ = client.stop_stream();
-                    return Err(format!("loopback packet size: {e}"));
-                }
             }
+            // Mandatory pacing sleep so a stalled WASAPI endpoint can never spin a CPU core.
+            thread::sleep(Duration::from_millis(10));
         }
         let _ = client.stop_stream();
+        ring.lock().unwrap().clear();
         Ok(())
     }
 
     fn loopback_worker(shared: Arc<SharedRuntime>, ring: Arc<Mutex<VecDeque<i16>>>) {
         let _ = wasapi::initialize_mta();
         while !shared.stop.load(Ordering::SeqCst) {
-            if shared.paused.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(120));
+            if !shared.should_capture_loopback() {
+                ring.lock().unwrap().clear();
+                shared.wait_until_woken();
                 continue;
             }
             if let Err(err) = run_wasapi_loopback_session(&shared, &ring) {
                 append_diag_log(&format!("loopback error: {err}"));
             }
-            if !shared.stop.load(Ordering::SeqCst) {
-                ring.lock().unwrap().clear();
+            ring.lock().unwrap().clear();
+            if shared.should_capture_loopback() {
                 thread::sleep(Duration::from_millis(500));
             }
         }
@@ -1499,9 +1600,13 @@ mod win_app {
         const NUM_BUFS: usize = 8;
 
         while !shared.stop.load(Ordering::SeqCst) {
-            if shared.paused.load(Ordering::SeqCst) {
-                shared.set_status(STATUS_PAUSED);
-                thread::sleep(Duration::from_millis(120));
+            if !shared.should_capture_mic() {
+                shared.set_status(if shared.paused.load(Ordering::SeqCst) {
+                    STATUS_PAUSED
+                } else {
+                    STATUS_LISTENING
+                });
+                shared.wait_until_woken();
                 continue;
             }
 
@@ -1563,8 +1668,7 @@ mod win_app {
                 waveInStart(hwi);
                 shared.set_status(STATUS_LISTENING);
 
-                while !shared.stop.load(Ordering::SeqCst)
-                    && !shared.paused.load(Ordering::SeqCst)
+                while shared.should_capture_mic()
                     && !shared.restart_audio.load(Ordering::SeqCst)
                 {
                     WaitForSingleObject(ev, 80);
@@ -1634,7 +1738,9 @@ mod win_app {
                     }
                 }
 
-                if let Some(utt) = acc.flush().filter(|u| u.len() >= 3200) {
+                if was_ptt && ptt_samples.len() >= 3200 {
+                    let _ = tx_utt.send(std::mem::take(&mut ptt_samples));
+                } else if let Some(utt) = acc.flush().filter(|u| u.len() >= 3200) {
                     let _ = tx_utt.send(utt);
                 }
                 waveInReset(hwi);
@@ -1761,12 +1867,18 @@ mod win_app {
                 cfg: Mutex::new(cfg),
                 cfg_path,
                 paused: AtomicBool::new(false),
+                display_off: AtomicBool::new(false),
                 ptt_active: AtomicBool::new(false),
                 restart_audio: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
                 status: AtomicU8::new(STATUS_LISTENING),
                 hwnd_addr: hwnd as usize,
+                wake_lock: Mutex::new(()),
+                wake_cv: Condvar::new(),
             });
+
+            let p_disp: HPOWERNOTIFY =
+                RegisterPowerSettingNotification(hwnd, &GUID_CONSOLE_DISPLAY_STATE, 0);
 
             let icon_green = make_status_icon(52, 211, 153);
             let icon_red = make_status_icon(244, 63, 94);
@@ -1804,6 +1916,10 @@ mod win_app {
             }
 
             shared.stop.store(true, Ordering::SeqCst);
+            shared.notify_workers();
+            if p_disp != 0 {
+                UnregisterPowerSettingNotification(p_disp);
+            }
             for hk in [HK_PAUSE, HK_LANG, HK_MIC, HK_ENGINE, HK_PTT] {
                 UnregisterHotKey(hwnd, hk);
             }
