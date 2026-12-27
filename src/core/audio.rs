@@ -63,6 +63,73 @@ impl HighPassFilter {
     }
 }
 
+/// Streaming downmixer + resampler converting native WASAPI playback audio
+/// (e.g. 48 kHz or 44.1 kHz stereo/multi-channel f32 or i16) to 16 kHz mono i16.
+#[derive(Debug, Clone)]
+pub struct LoopbackResampler {
+    src_rate: u32,
+    channels: usize,
+    phase: f64,
+    prev_sample: f32,
+    lp_state: f32,
+}
+
+impl LoopbackResampler {
+    pub fn new(src_rate: u32, channels: u16) -> Self {
+        Self {
+            src_rate: src_rate.max(8_000),
+            channels: usize::from(channels.max(1)),
+            phase: 0.0,
+            prev_sample: 0.0,
+            lp_state: 0.0,
+        }
+    }
+
+    pub fn push_interleaved_f32(&mut self, interleaved: &[f32], out: &mut Vec<i16>) {
+        let frames = interleaved.len() / self.channels;
+        if frames == 0 {
+            return;
+        }
+        let step = f64::from(self.src_rate) / f64::from(SAMPLE_RATE);
+        let lp_alpha = (f64::from(SAMPLE_RATE) / f64::from(self.src_rate)).clamp(0.15, 1.0) as f32;
+        let inv_ch = 1.0 / (self.channels as f32);
+
+        // Downmix to mono + simple anti-aliasing low-pass before decimation
+        let mut mono = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let base = f * self.channels;
+            let mut sum = 0.0f32;
+            for &s in &interleaved[base..base + self.channels] {
+                if s.is_finite() {
+                    sum += s;
+                }
+            }
+            let avg = sum * inv_ch;
+            self.lp_state += lp_alpha * (avg - self.lp_state);
+            mono.push(self.lp_state);
+        }
+
+        let mut pos = self.phase;
+        while (pos as usize) < mono.len() {
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let s0 = if idx == 0 {
+                self.prev_sample
+            } else {
+                mono[idx - 1]
+            };
+            let s1 = mono[idx];
+            let interp = s0 + (s1 - s0) * frac;
+            out.push((interp.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            pos += step;
+        }
+        self.phase = pos - mono.len() as f64;
+        if let Some(&last) = mono.last() {
+            self.prev_sample = last;
+        }
+    }
+}
+
 pub fn chunk_rms(samples: &[i16]) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -99,5 +166,16 @@ mod tests {
         let mut dc = vec![10_000i16; 1600];
         hpf.process_in_place(&mut dc);
         assert!(dc.last().unwrap().abs() < 50);
+    }
+
+    #[test]
+    fn loopback_resampler_converts_48khz_stereo_to_16khz_mono() {
+        let mut rs = LoopbackResampler::new(48_000, 2);
+        // 10 ms at 48 kHz stereo = 480 frames = 960 floats -> 160 samples at 16 kHz mono
+        let stereo = vec![0.5f32; 480 * 2];
+        let mut out = Vec::new();
+        rs.push_interleaved_f32(&stereo, &mut out);
+        assert_eq!(out.len(), 160);
+        assert!(*out.last().unwrap() > 14_000);
     }
 }

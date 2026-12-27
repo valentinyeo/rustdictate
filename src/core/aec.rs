@@ -95,13 +95,13 @@ impl EchoCanceller {
         let mut residual_clamped = false;
 
         // Secondary residual-bleed guard: while system audio is actively playing,
-        // if AEC3 heavily attenuated the signal (meaning the mic signal was mostly echo)
-        // and only low-level nonlinear speaker residual remains, gate it cleanly so VAD
-        // never triggers on faint YouTube leftovers while close-mic speech passes through.
+        // if AEC3 attenuated the signal (meaning the mic signal was dominated by echo)
+        // or only speaker residual remains, gate it cleanly so VAD never triggers on
+        // Twitch/YouTube narration while close-mic speech still punches through.
         if render_active
-            && raw_mic_rms > 0.005
-            && clean_rms < raw_mic_rms * 0.45
-            && clean_rms < 0.032
+            && raw_mic_rms > 0.004
+            && clean_rms < raw_mic_rms * 0.65
+            && clean_rms < 0.048
         {
             out.fill(0);
             clean_rms = 0.0;

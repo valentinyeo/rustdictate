@@ -149,6 +149,7 @@ fn handle_cli_flags(args: &[String]) -> Option<ExitCode> {
                  Lightweight Windows dictation tray app and CLI (Cohere Transcribe 2 + Deepgram Nova-3).\n\n\
                  Hotkeys: Ctrl+Alt+X (Pause/Resume), Ctrl+Alt+L (EN/DE), Ctrl+Alt+M (Cycle Mic), Ctrl+Alt+P (Switch Engine).\n\
                  Flags:\n  --version\n  --help\n  --doctor\n  --self-test\n  \
+                 --probe-aec [secs]\n  \
                  --transcribe <wav> [--provider cohere|deepgram] [--model <id>] [--lang <code|auto>]"
             );
             Some(ExitCode::SUCCESS)
@@ -186,6 +187,24 @@ fn handle_cli_flags(args: &[String]) -> Option<ExitCode> {
                 Some(ExitCode::from(1))
             }
         },
+        #[cfg(windows)]
+        "--probe-aec" => {
+            let secs = args
+                .get(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2)
+                .clamp(1, 10);
+            match win_app::probe_loopback(secs) {
+                Ok(report) => {
+                    println!("{report}");
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(err) => {
+                    eprintln!("probe-aec failed: {err}");
+                    Some(ExitCode::from(1))
+                }
+            }
+        }
         _ => None,
     }
 }
@@ -227,7 +246,8 @@ mod win_app {
 
     use rustdictate::core::aec::{EchoCanceller, AEC_FRAME_SAMPLES};
     use rustdictate::core::audio::{
-        encode_wav_16khz_mono, HighPassFilter, BITS_PER_SAMPLE, CHANNELS, SAMPLE_RATE,
+        chunk_rms, encode_wav_16khz_mono, HighPassFilter, LoopbackResampler, BITS_PER_SAMPLE,
+        CHANNELS, SAMPLE_RATE,
     };
     use rustdictate::core::config::{
         AppConfig, NoiseMode, SttProvider, COHERE_MODEL_NANO, COHERE_MODEL_STANDARD,
@@ -1229,26 +1249,159 @@ mod win_app {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    fn append_diag_log(line: &str) {
+        if let Some(parent) = AppConfig::default_config_path().parent() {
+            let log_path = parent.join("rustdictate.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    fn decode_native_packet_to_f32(
+        raw_bytes: &mut VecDeque<u8>,
+        bits: u16,
+        is_float: bool,
+        out_f32: &mut Vec<f32>,
+    ) {
+        out_f32.clear();
+        if is_float && bits == 32 {
+            while raw_bytes.len() >= 4 {
+                let b0 = raw_bytes.pop_front().unwrap();
+                let b1 = raw_bytes.pop_front().unwrap();
+                let b2 = raw_bytes.pop_front().unwrap();
+                let b3 = raw_bytes.pop_front().unwrap();
+                out_f32.push(f32::from_le_bytes([b0, b1, b2, b3]));
+            }
+        } else if !is_float && bits == 16 {
+            while raw_bytes.len() >= 2 {
+                let b0 = raw_bytes.pop_front().unwrap();
+                let b1 = raw_bytes.pop_front().unwrap();
+                let s = i16::from_le_bytes([b0, b1]);
+                out_f32.push(f32::from(s) / 32768.0);
+            }
+        } else if !is_float && bits == 32 {
+            while raw_bytes.len() >= 4 {
+                let b0 = raw_bytes.pop_front().unwrap();
+                let b1 = raw_bytes.pop_front().unwrap();
+                let b2 = raw_bytes.pop_front().unwrap();
+                let b3 = raw_bytes.pop_front().unwrap();
+                let s = i32::from_le_bytes([b0, b1, b2, b3]);
+                out_f32.push((s as f32) / 2_147_483_648.0);
+            }
+        } else {
+            raw_bytes.clear();
+        }
+    }
+
+    pub fn probe_loopback(secs: u64) -> Result<String, String> {
+        use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode};
+
+        let _ = wasapi::initialize_mta();
+        let enumerator = DeviceEnumerator::new().map_err(|e| format!("enumerator: {e}"))?;
+        let device = enumerator
+            .get_default_device(Direction::Render)
+            .map_err(|e| format!("default render device: {e}"))?;
+        let dev_name = device
+            .get_friendlyname()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let mut client = device
+            .get_iaudioclient()
+            .map_err(|e| format!("audio client: {e}"))?;
+        let mix_fmt = client
+            .get_mixformat()
+            .map_err(|e| format!("get_mixformat: {e}"))?;
+        let src_rate = mix_fmt.get_samplespersec();
+        let src_ch = mix_fmt.get_nchannels();
+        let src_bits = mix_fmt.get_bitspersample();
+        let is_float = matches!(mix_fmt.get_subformat(), Ok(SampleType::Float));
+        let mode = StreamMode::PollingShared {
+            autoconvert: false,
+            buffer_duration_hns: 400_000,
+        };
+        client
+            .initialize_client(&mix_fmt, Direction::Capture, mode, None)
+            .map_err(|e| format!("init native loopback: {e}"))?;
+        let capture = client
+            .get_audiocaptureclient()
+            .map_err(|e| format!("capture client: {e}"))?;
+        client
+            .start_stream()
+            .map_err(|e| format!("start loopback: {e}"))?;
+
+        let mut raw_bytes: VecDeque<u8> = VecDeque::with_capacity(32_768);
+        let mut scratch_f32: Vec<f32> = Vec::with_capacity(4096);
+        let mut resampler = LoopbackResampler::new(src_rate, src_ch);
+        let mut all_16k: Vec<i16> = Vec::new();
+        let mut packets = 0u64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+
+        while std::time::Instant::now() < deadline {
+            match capture.get_next_packet_size() {
+                Ok(Some(frames)) if frames > 0 => {
+                    capture
+                        .read_from_device_to_deque(&mut raw_bytes)
+                        .map_err(|e| format!("read loopback: {e}"))?;
+                    decode_native_packet_to_f32(
+                        &mut raw_bytes,
+                        src_bits,
+                        is_float,
+                        &mut scratch_f32,
+                    );
+                    resampler.push_interleaved_f32(&scratch_f32, &mut all_16k);
+                    packets += 1;
+                }
+                Ok(_) => thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    let _ = client.stop_stream();
+                    return Err(format!("packet size: {e}"));
+                }
+            }
+        }
+        let _ = client.stop_stream();
+        let rms = chunk_rms(&all_16k);
+        Ok(format!(
+            "probe ok device=\"{dev_name}\" native={src_rate}Hz/{src_ch}ch/{src_bits}bit/float={is_float} packets={packets} samples_16k={} rms={rms:.5}",
+            all_16k.len()
+        ))
+    }
+
     fn run_wasapi_loopback_session(
         shared: &Arc<SharedRuntime>,
         ring: &Arc<Mutex<VecDeque<i16>>>,
     ) -> Result<(), String> {
-        use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+        use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode};
 
         let enumerator = DeviceEnumerator::new().map_err(|e| format!("enumerator: {e}"))?;
         let device = enumerator
             .get_default_device(Direction::Render)
             .map_err(|e| format!("default render device: {e}"))?;
+        let dev_name = device
+            .get_friendlyname()
+            .unwrap_or_else(|_| "unknown".to_string());
         let mut client = device
             .get_iaudioclient()
             .map_err(|e| format!("audio client: {e}"))?;
-        let fmt = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 1, None);
+        // Windows forbids AUTOCONVERTPCM combined with LOOPBACK; always open native mix format
+        // and resample to 16 kHz mono in Rust.
+        let mix_fmt = client
+            .get_mixformat()
+            .map_err(|e| format!("get_mixformat: {e}"))?;
+        let src_rate = mix_fmt.get_samplespersec();
+        let src_ch = mix_fmt.get_nchannels();
+        let src_bits = mix_fmt.get_bitspersample();
+        let is_float = matches!(mix_fmt.get_subformat(), Ok(SampleType::Float));
         let mode = StreamMode::PollingShared {
-            autoconvert: true,
+            autoconvert: false,
             buffer_duration_hns: 400_000,
         };
         client
-            .initialize_client(&fmt, Direction::Capture, mode, None)
+            .initialize_client(&mix_fmt, Direction::Capture, mode, None)
             .map_err(|e| format!("init loopback: {e}"))?;
         let capture = client
             .get_audiocaptureclient()
@@ -1257,8 +1410,15 @@ mod win_app {
             .start_stream()
             .map_err(|e| format!("start loopback: {e}"))?;
 
-        let max_ring = (SAMPLE_RATE as usize) / 5; // 200 ms cap to prevent drift
-        let mut raw_bytes: VecDeque<u8> = VecDeque::with_capacity(8192);
+        append_diag_log(&format!(
+            "loopback started: device=\"{dev_name}\" rate={src_rate} ch={src_ch} bits={src_bits} float={is_float}"
+        ));
+
+        let max_ring = (SAMPLE_RATE as usize) / 4; // 250 ms cap to prevent drift
+        let mut raw_bytes: VecDeque<u8> = VecDeque::with_capacity(32_768);
+        let mut scratch_f32: Vec<f32> = Vec::with_capacity(4096);
+        let mut scratch_16k: Vec<i16> = Vec::with_capacity(1024);
+        let mut resampler = LoopbackResampler::new(src_rate, src_ch);
 
         while !shared.stop.load(Ordering::SeqCst) {
             if shared.paused.load(Ordering::SeqCst) {
@@ -1273,26 +1433,24 @@ mod win_app {
                         let _ = client.stop_stream();
                         return Err(format!("read loopback: {e}"));
                     }
-                    let mut guard = ring.lock().unwrap();
-                    while raw_bytes.len() >= 4 {
-                        let b0 = raw_bytes.pop_front().unwrap();
-                        let b1 = raw_bytes.pop_front().unwrap();
-                        let b2 = raw_bytes.pop_front().unwrap();
-                        let b3 = raw_bytes.pop_front().unwrap();
-                        let sample_f = f32::from_le_bytes([b0, b1, b2, b3]);
-                        let sample_i = if sample_f.is_finite() {
-                            (sample_f.clamp(-1.0, 1.0) * 32767.0).round() as i16
-                        } else {
-                            0
-                        };
-                        guard.push_back(sample_i);
-                    }
-                    while guard.len() > max_ring {
-                        guard.pop_front();
+                    decode_native_packet_to_f32(
+                        &mut raw_bytes,
+                        src_bits,
+                        is_float,
+                        &mut scratch_f32,
+                    );
+                    scratch_16k.clear();
+                    resampler.push_interleaved_f32(&scratch_f32, &mut scratch_16k);
+                    if !scratch_16k.is_empty() {
+                        let mut guard = ring.lock().unwrap();
+                        guard.extend(scratch_16k.iter().copied());
+                        while guard.len() > max_ring {
+                            guard.pop_front();
+                        }
                     }
                 }
                 Ok(_) => {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(8));
                 }
                 Err(e) => {
                     let _ = client.stop_stream();
@@ -1311,7 +1469,9 @@ mod win_app {
                 thread::sleep(Duration::from_millis(120));
                 continue;
             }
-            let _ = run_wasapi_loopback_session(&shared, &ring);
+            if let Err(err) = run_wasapi_loopback_session(&shared, &ring) {
+                append_diag_log(&format!("loopback error: {err}"));
+            }
             if !shared.stop.load(Ordering::SeqCst) {
                 ring.lock().unwrap().clear();
                 thread::sleep(Duration::from_millis(500));
@@ -1321,12 +1481,12 @@ mod win_app {
 
     fn pop_loopback_frame(ring: &Mutex<VecDeque<i16>>, out: &mut [i16; AEC_FRAME_SAMPLES]) {
         let mut guard = ring.lock().unwrap();
-        if guard.len() >= AEC_FRAME_SAMPLES {
-            for slot in out.iter_mut() {
-                *slot = guard.pop_front().unwrap_or(0);
-            }
-        } else {
-            out.fill(0);
+        let avail = guard.len().min(AEC_FRAME_SAMPLES);
+        for slot in out.iter_mut().take(avail) {
+            *slot = guard.pop_front().unwrap_or(0);
+        }
+        if avail < AEC_FRAME_SAMPLES {
+            out[avail..].fill(0);
         }
     }
 

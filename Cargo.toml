@@ -1,6 +1,6 @@
 [package]
 name = "rustdictate"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Lightweight Windows dictation tray app and CLI in Rust supporting Cohere Transcribe 2 and Deepgram Nova-3"
 license = "MIT"
