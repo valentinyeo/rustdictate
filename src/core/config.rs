@@ -245,7 +245,7 @@ pub struct KeyboardConfig {
 impl Default for KeyboardConfig {
     fn default() -> Self {
         Self {
-            injection: "paste".to_string(),
+            injection: "type".to_string(),
         }
     }
 }
@@ -336,8 +336,8 @@ impl AppConfig {
         if self.audio.silence_threshold_ms < 500 {
             self.audio.silence_threshold_ms = 5000;
         }
-        if self.keyboard.injection != "type" {
-            self.keyboard.injection = "paste".to_string();
+        if self.keyboard.injection != "paste" {
+            self.keyboard.injection = "type".to_string();
         }
     }
 

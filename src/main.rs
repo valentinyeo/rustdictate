@@ -299,12 +299,12 @@ mod win_app {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-        LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-        TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP,
-        MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
-        PBT_POWERSETTINGCHANGE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP,
-        WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+        DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetClassNameW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO,
+        MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
+        PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+        WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
         WNDCLASSEXW,
     };
 
@@ -563,40 +563,60 @@ mod win_app {
         );
     }
 
-    unsafe fn send_unicode_text(text: &str) {
-        let mut inputs = Vec::new();
-        for unit in text.encode_utf16() {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+    unsafe fn is_legacy_console_foreground() -> bool {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
         }
-        if !inputs.is_empty() {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<INPUT>() as i32,
-            );
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32) as usize;
+        if len == 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len]);
+        cls.eq_ignore_ascii_case("ConsoleWindowClass")
+    }
+
+    unsafe fn send_unicode_text(text: &str) {
+        let units: Vec<u16> = text.encode_utf16().filter(|&u| u != 0x000D).collect();
+        for chunk in units.chunks(32) {
+            let mut inputs = Vec::with_capacity(chunk.len() * 2);
+            for &unit in chunk {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            if !inputs.is_empty() {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                );
+            }
+            if units.len() > 32 {
+                Sleep(2);
+            }
         }
     }
 
@@ -608,7 +628,7 @@ mod win_app {
         let payload = format!("{trimmed} ");
         wait_modifiers_released();
         unsafe {
-            if injection_mode == "type" {
+            if injection_mode != "paste" || is_legacy_console_foreground() {
                 send_unicode_text(&payload);
                 return;
             }
@@ -697,7 +717,7 @@ mod win_app {
 
         fn wait_until_woken(&self) {
             let g = self.wake_lock.lock().unwrap();
-            let _ = self.wake_cv.wait(g);
+            drop(self.wake_cv.wait(g));
         }
 
         fn should_capture_mic(&self) -> bool {
@@ -1522,7 +1542,9 @@ mod win_app {
                             stalled_reads = stalled_reads.saturating_add(1);
                             if stalled_reads >= 20 {
                                 let _ = client.stop_stream();
-                                return Err("loopback stalled (zero bytes on ready packet)".to_string());
+                                return Err(
+                                    "loopback stalled (zero bytes on ready packet)".to_string()
+                                );
                             }
                             break;
                         }
@@ -1668,9 +1690,7 @@ mod win_app {
                 waveInStart(hwi);
                 shared.set_status(STATUS_LISTENING);
 
-                while shared.should_capture_mic()
-                    && !shared.restart_audio.load(Ordering::SeqCst)
-                {
+                while shared.should_capture_mic() && !shared.restart_audio.load(Ordering::SeqCst) {
                     WaitForSingleObject(ev, 80);
                     let (ptt_mode, ignore_sys) = {
                         let g = shared.cfg.lock().unwrap();
@@ -1764,8 +1784,13 @@ mod win_app {
             }
             shared.set_status(STATUS_SPEAKING);
             let wav = encode_wav_16khz_mono(&samples);
-            if let Ok(text) = transcribe_wav(&cfg, &wav) {
-                inject_transcript(&text, &cfg.keyboard.injection);
+            match transcribe_wav(&cfg, &wav) {
+                Ok(text) => {
+                    inject_transcript(&text, &cfg.keyboard.injection);
+                }
+                Err(err) => {
+                    append_diag_log(&format!("stt error ({}): {err}", cfg.stt.provider.as_str()));
+                }
             }
             shared.set_status(if shared.paused.load(Ordering::SeqCst) {
                 STATUS_PAUSED
